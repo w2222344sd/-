@@ -1,36 +1,45 @@
-"""동서대 LearningX 강의 녹취·요약 도구.
+"""동서대 LearningX 강의 → MP3 일괄 추출 (NotebookLM 등에 올려 복습용).
 
-사용법:
-  python main.py              대화형 메뉴
-  python main.py login        브라우저를 띄워 직접 로그인(세션 저장)
-  python main.py courses      수강 과목 목록
-  python main.py lectures     과목 선택 → 주차별 강의 영상 목록
-  python main.py test         강의 1개만 시험 처리
-  python main.py run          선택한 과목의 여러 강의 일괄 처리(테스트 성공 후)
-  python main.py exam         과목 기말 총정리(주차 요약본만 사용, API 1회)
-  python main.py probe        구조 분석용 원본 데이터 덤프(debug/)
-옵션: --course N  --select "1,3,5-8"  --no-summary  --refresh  --force
+  python main.py            메뉴
+  python main.py login      브라우저에서 직접 로그인(세션 저장) — 만료되면 자동으로 다시 요청
+  python main.py test       강의 1개만 시험 추출
+  python main.py run        과목 선택 → 강의 선택 → 일괄 추출 (test 성공 후)
+  python main.py probe      목록이 안 나올 때 구조 분석용 덤프(debug/)
+옵션: --course N  --select "all|1,3|5-8"  --workers N  --refresh  --force
 """
 import argparse
 import sys
 
-from lx import discover, pipeline
-from lx.common import DATA, die, load_config, log, parse_selection, read_json, write_json
+from lx import batch, discover
+from lx.common import TEST_OK_FILE, die, fmt_ts, load_config, log, parse_selection, read_json, write_json
 from lx.session import AuthError, Session, interactive_login
 
 if sys.platform == "win32":
-    try:
-        sys.stdout.reconfigure(encoding="utf-8")
-        sys.stderr.reconfigure(encoding="utf-8")
-    except Exception:
-        pass
+    for st in (sys.stdout, sys.stderr):
+        try:
+            st.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
 
 
-def pick(prompt, n, arg=None, single=False):
-    if arg:
-        sel = parse_selection(arg, n)
-    else:
-        sel = parse_selection(input(prompt), n)
+def open_session(cfg):
+    for attempt in (0, 1):
+        try:
+            s = Session(cfg)
+            s.api("/api/v1/users/self")
+            return s
+        except AuthError as e:
+            if attempt:
+                die(str(e))
+            log("로그인이 필요합니다. 열리는 브라우저 창에서 직접 로그인하세요.")
+            try:
+                interactive_login(cfg)
+            except AuthError as e2:
+                die(str(e2))
+
+
+def ask(prompt, n, arg=None, single=False):
+    sel = parse_selection(arg if arg else input(prompt), n)
     if single:
         if not sel:
             die("선택이 올바르지 않습니다.")
@@ -38,7 +47,7 @@ def pick(prompt, n, arg=None, single=False):
     return sel
 
 
-def choose_course(s, args):
+def choose_lectures(s, cfg, args):
     courses = discover.list_courses(s)
     if not courses:
         die("수강 과목을 찾지 못했습니다.")
@@ -46,75 +55,49 @@ def choose_course(s, args):
     for i, c in enumerate(courses, 1):
         term = (c.get("term") or {}).get("name") or ""
         log(f"  {i:2d}. {c['name']}  {('(' + term + ')') if term else ''}")
-    i = pick("과목 번호: ", len(courses), args.course, single=True)
-    return courses[i]
+    course = courses[ask("과목 번호: ", len(courses), args.course, single=True)]
 
-
-def show_lectures(lectures):
-    log(f"\n강의 영상 {len(lectures)}개:")
-    for i, l in enumerate(lectures, 1):
-        dur = f" ({int(float(l['duration']) // 60)}분)" if str(l.get("duration") or "").replace(".", "").isdigit() else ""
-        log(f"  {i:3d}. [{l['week'] or '?':>2}주차] {l['title']}{dur}  <{l['content_type'] or l['source']}>")
-
-
-def get_lectures(s, course, args):
     lectures = discover.list_lectures(s, course, refresh=args.refresh)
     if not lectures:
-        log("\n강의 영상을 찾지 못했습니다. 'python main.py probe' 로 구조를 덤프해 확인해 주세요.")
-        sys.exit(1)
-    return lectures
-
-
-def summarize_counts(results):
-    from collections import Counter
-    c = Counter(results)
-    log(f"\n완료: 성공 {c['ok']} / 접근·녹화 제한 {c['restricted']} / 미지원 {c['unsupported']} / 오류 {c['error']}")
-    if c["restricted"] or c["unsupported"]:
-        log("제한·미지원 목록은 output/<과목>/_접근제한_보고.txt 에 기록했습니다(우회 시도 없음).")
+        die("강의 영상을 찾지 못했습니다. 'python main.py probe' 로 구조를 덤프해 확인해 주세요.")
+    paths = batch.assign_paths(cfg, lectures)
+    log(f"\n강의 영상 {len(lectures)}개 (✓ = 이미 추출됨):")
+    for i, l in enumerate(lectures, 1):
+        mark = "✓" if paths[l["key"]].exists() else " "
+        log(f"  {i:3d}. {mark} [{l['week'] or '?':>2}주차] {l['title']}")
+    return lectures, paths
 
 
 def cmd_test(s, cfg, args):
-    course = choose_course(s, args)
-    lectures = get_lectures(s, course, args)
-    show_lectures(lectures)
-    i = pick("\n테스트할 강의 번호 1개 (짧은 강의 추천): ", len(lectures), args.select, single=True)
-    if cfg.get("use_batch_api"):
-        log("(테스트는 즉시 결과 확인을 위해 일반 API 로 요약합니다)")
-    cfg = dict(cfg, use_batch_api=False)
-    r = pipeline.process(s, cfg, lectures[i], do_summary=not args.no_summary)
-    if r == "ok":
-        write_json(DATA / "test_passed.json", {"course": course["name"], "lecture": lectures[i]["title"]})
-        log("\n✅ 테스트 성공! 결과 파일을 열어 품질을 확인한 뒤 'run' 으로 일괄 처리하세요.")
+    lectures, paths = choose_lectures(s, cfg, args)
+    i = ask("\n테스트할 강의 번호 1개 (짧은 강의 추천): ", len(lectures), args.select, single=True)
+    lec = lectures[i]
+    res = batch.run_batch(s, cfg, [lec], paths, 1)
+    out = paths[lec["key"]]
+    if out.exists():
+        write_json(TEST_OK_FILE, {"lecture": lec["title"]})
+        log(f"\n✅ 테스트 성공: {out}\n   재생해서 음질을 확인한 뒤 'python main.py run' 으로 일괄 추출하세요.")
+    elif not res:
+        log("\n(이미 추출된 강의입니다. 다른 강의를 테스트하거나 파일을 지우고 다시 시도하세요.)")
     else:
-        log("\n❌ 테스트 실패. 위 메시지를 확인하세요. (다른 강의로 다시 test 가능)")
-    summarize_counts([r])
+        log("\n❌ 테스트 실패. 위 메시지를 확인하세요. 다른 강의로 다시 test 해볼 수 있습니다.")
 
 
 def cmd_run(s, cfg, args):
-    if not read_json(DATA / "test_passed.json") and not args.force:
-        die("아직 테스트를 통과하지 않았습니다. 먼저 'python main.py test' 로 강의 1개를 확인하세요.\n"
-            "(그래도 진행하려면 --force)")
-    course = choose_course(s, args)
-    lectures = get_lectures(s, course, args)
-    show_lectures(lectures)
-    sel = pick("\n처리할 강의 (예: all / 1-5 / 2,4,7): ", len(lectures), args.select)
-    targets = [lectures[i] for i in sel]
-    log(f"\n{len(targets)}개 강의를 순서대로 처리합니다. 중단(Ctrl+C) 후 다시 실행하면 완료된 강의는 건너뜁니다.")
-    results = [pipeline.process(s, cfg, l, do_summary=not args.no_summary) for l in targets]
-    if cfg.get("use_batch_api") and cfg.get("summarize") and not args.no_summary:
-        pipeline.batch_summaries(cfg, targets)
-    summarize_counts(results)
-    if not args.no_summary and input("\n이 과목 기말 총정리본도 만들까요? (API 1회) [y/N]: ").strip().lower() == "y":
-        pipeline.course_exam_summary(cfg, course["name"])
+    if not read_json(TEST_OK_FILE) and not args.force:
+        die("아직 테스트를 통과하지 않았습니다. 먼저 'python main.py test' 로 강의 1개를 확인하세요. "
+            "(건너뛰려면 --force)")
+    lectures, paths = choose_lectures(s, cfg, args)
+    sel = ask("\n추출할 강의 (all / 1-5 / 2,4,7): ", len(lectures), args.select)
+    batch.run_batch(s, cfg, [lectures[i] for i in sel], paths, args.workers or cfg["workers"])
 
 
 def main():
-    ap = argparse.ArgumentParser(description="LearningX 강의 녹취·요약")
-    ap.add_argument("cmd", nargs="?", default="menu",
-                    choices=["menu", "login", "courses", "lectures", "test", "run", "exam", "probe"])
-    ap.add_argument("--course", help="과목 번호")
-    ap.add_argument("--select", help="강의 번호 선택 (all, 1-5, 2,4)")
-    ap.add_argument("--no-summary", action="store_true", help="녹취록만 생성(Claude 호출 안 함)")
+    ap = argparse.ArgumentParser(description="LearningX 강의 MP3 추출")
+    ap.add_argument("cmd", nargs="?", default="menu", choices=["menu", "login", "test", "run", "probe"])
+    ap.add_argument("--course")
+    ap.add_argument("--select")
+    ap.add_argument("--workers", type=int)
     ap.add_argument("--refresh", action="store_true", help="강의 목록 새로 가져오기")
     ap.add_argument("--force", action="store_true", help="테스트 없이 일괄 처리")
     args = ap.parse_args()
@@ -122,40 +105,30 @@ def main():
 
     cmd = args.cmd
     if cmd == "menu":
-        log("=== LearningX 강의 녹취·요약 ===\n 1) 로그인\n 2) 과목/강의 목록 보기\n"
-            " 3) 강의 1개 테스트\n 4) 일괄 처리\n 5) 과목 기말 총정리\n 0) 종료")
-        cmd = {"1": "login", "2": "lectures", "3": "test", "4": "run", "5": "exam"}.get(input("선택: ").strip())
+        log("=== LearningX 강의 → MP3 ===\n 1) 로그인\n 2) 강의 1개 테스트\n 3) 일괄 추출\n 0) 종료")
+        cmd = {"1": "login", "2": "test", "3": "run"}.get(input("선택: ").strip())
         if not cmd:
             return
-
     if cmd == "login":
         interactive_login(cfg)
         return
-    try:
-        s = Session(cfg)
-        s.api("/api/v1/users/self")
-    except AuthError as e:
-        die(f"{e}\n→ 'python main.py login' 으로 다시 로그인하세요.")
 
+    s = open_session(cfg)
     try:
-        if cmd == "courses":
-            for i, c in enumerate(discover.list_courses(s), 1):
-                log(f"  {i:2d}. {c['name']}")
-        elif cmd == "lectures":
-            show_lectures(get_lectures(s, choose_course(s, args), args))
-        elif cmd == "test":
+        if cmd == "test":
             cmd_test(s, cfg, args)
         elif cmd == "run":
             cmd_run(s, cfg, args)
-        elif cmd == "exam":
-            pipeline.course_exam_summary(cfg, choose_course(s, args)["name"])
         elif cmd == "probe":
-            d = discover.dump_debug(s, choose_course(s, args))
-            log(f"덤프 저장: {d}  (개인정보가 포함될 수 있으니 공유 전 확인)")
+            courses = discover.list_courses(s)
+            for i, c in enumerate(courses, 1):
+                log(f"  {i:2d}. {c['name']}")
+            c = courses[ask("과목 번호: ", len(courses), args.course, single=True)]
+            log(f"덤프 저장: {discover.dump_debug(s, c)}  (개인정보가 포함될 수 있으니 공유 전 확인)")
     except AuthError as e:
-        die(f"{e}")
+        die(str(e))
     except KeyboardInterrupt:
-        log("\n중단했습니다. 다시 실행하면 완료된 강의는 건너뜁니다.")
+        log("\n중단했습니다.")
 
 
 if __name__ == "__main__":

@@ -8,20 +8,15 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 PROFILE_DIR = ROOT / "browser_profile"
 COOKIE_FILE = DATA / "cookies.json"
-STATE_FILE = DATA / "state.json"
+TEST_OK_FILE = DATA / "test_ok.json"
 DEBUG_DIR = ROOT / "debug"
 
 DEFAULTS = {
     "base_url": "https://canvas.dongseo.ac.kr",
     "output_dir": "output",
-    "browser_channel": "auto",      # auto | msedge | chrome | chromium
-    "whisper_model": "small",       # tiny | base | small | medium (사양이 낮으면 base)
-    "whisper_threads": 0,           # 0 = 자동
-    "keep_audio": False,
-    "summarize": True,
-    "claude_model": "claude-opus-5-5",
-    "claude_effort": "medium",      # low | medium | high
-    "use_batch_api": False,         # True면 Message Batches API(50% 할인, 최대 24시간 대기)
+    "workers": 2,                 # 동시 처리 개수(저사양 PC는 1~2 권장, 최대 4)
+    "browser_channel": "auto",    # auto | msedge | chrome | chromium
+    "browser_path": "",           # 브라우저 실행 파일을 직접 지정할 때
 }
 
 
@@ -76,26 +71,15 @@ def parse_selection(text, n):
     for part in re.split(r"[,\s]+", text):
         if not part:
             continue
-        if "-" in part:
-            a, b = part.split("-", 1)
-            out.extend(range(int(a) - 1, int(b)))
-        else:
-            out.append(int(part) - 1)
+        try:
+            if "-" in part:
+                a, b = part.split("-", 1)
+                out.extend(range(int(a) - 1, int(b)))
+            else:
+                out.append(int(part) - 1)
+        except ValueError:
+            pass
     return [i for i in dict.fromkeys(out) if 0 <= i < n]
-
-
-class State:
-    """처리 이력(재개용). data/state.json"""
-
-    def __init__(self):
-        self.d = read_json(STATE_FILE, {}) or {}
-
-    def get(self, key):
-        return self.d.get(key, {})
-
-    def update(self, key, **kw):
-        self.d.setdefault(key, {}).update(kw)
-        write_json(STATE_FILE, self.d)
 
 
 def log(msg):

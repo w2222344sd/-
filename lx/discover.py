@@ -238,7 +238,6 @@ def list_lectures(s, course, refresh=False):
             "course_id": course["id"], "course_name": course["name"],
             "week": wk, "week_name": wname or "", "title": it.get("title") or f.get("display_name"),
             "content_type": ctype, "file_id": f["id"], "file_url": f.get("url"),
-            "media_entry_id": f.get("media_entry_id"),
             "completion": (it.get("completion_requirement") or {}),
         })
 
