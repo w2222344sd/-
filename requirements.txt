@@ -1,0 +1,5 @@
+playwright>=1.44
+faster-whisper>=1.0.3
+av>=12,<16
+imageio-ffmpeg>=0.5.1
+anthropic>=0.75
